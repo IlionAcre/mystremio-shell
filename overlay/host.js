@@ -378,6 +378,7 @@
   // plugins/board/index.ts
   var isRendered = ({ content }) => !(content?.type === "Err" && content.content === "EmptyContent");
   var GRIP = '<svg viewBox="0 0 24 24"><path d="M9 5a1.5 1.5 0 1 1-3 0 1.5 1.5 0 0 1 3 0Zm0 7a1.5 1.5 0 1 1-3 0 1.5 1.5 0 0 1 3 0Zm0 7a1.5 1.5 0 1 1-3 0 1.5 1.5 0 0 1 3 0Zm9-14a1.5 1.5 0 1 1-3 0 1.5 1.5 0 0 1 3 0Zm0 7a1.5 1.5 0 1 1-3 0 1.5 1.5 0 0 1 3 0Zm0 7a1.5 1.5 0 1 1-3 0 1.5 1.5 0 0 1 3 0Z"/></svg>';
+  var HOME_ICON = '<svg viewBox="0 0 24 24" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M4 11.5 12 5l8 6.5V19a1 1 0 0 1-1 1h-4.5v-5h-5v5H5a1 1 0 0 1-1-1z"/></svg>';
   var el = (tag, className = "", text = "") => {
     const element = document.createElement(tag);
     element.className = className;
@@ -424,7 +425,7 @@
           if (!row2) return;
           const title = element.querySelector('[class*="title-"]')?.textContent?.trim();
           if (title && row2.key !== CONTINUE_WATCHING) seen[row2.key] = title;
-          element.style.order = String(row2.position);
+          element.style.order = String(row2.position + 1);
           element.dataset.mysBoardRow = row2.key;
           element.toggleAttribute("data-mys-board-hidden", row2.hidden);
         });
@@ -539,11 +540,12 @@
     api.ui.settingsSection("Home screen", (body) => {
       body.dataset.mysBoardEditor = "";
       return editor(body);
-    });
+    }, HOME_ICON);
     api.slots.add("board.rows", {
-      placement: "before",
+      placement: "prepend",
       mount: (slot) => {
         slot.className = "mys-board-shortcut";
+        slot.style.order = "1";
         const button = el("button", "mys-button", "Customize home");
         button.dataset.mysBoardCustomize = "";
         button.addEventListener("click", () => {
@@ -562,7 +564,7 @@
     manifest: {
       id: "board",
       name: "Home screen",
-      version: "1.0.0",
+      version: "1.0.1",
       apiVersion: 0,
       description: "Reorder the sections of the home screen, remove the ones you do not want and add them back.",
       entry: "index.js",
@@ -1011,8 +1013,6 @@ ${unpack(html)}`)?.[0] ?? null;
 
   // plugins/streams/styles.css
   var styles_default3 = `[data-mys-streams-native] { display: none !important; }
-/* The app's addon filter is replaced by the one in our toolbar. */
-[data-mys-streams-toolbar] [class*="select-input-container-"] { display: none !important; }
 
 .mys-streams {
     flex: 1;
@@ -1345,16 +1345,17 @@ ${unpack(html)}`)?.[0] ?? null;
         onDefaultOrder: (order) => api.storage.set("order", order)
       }));
       draw();
-    });
+    }, LANGUAGES_ICON);
     api.anchors.watch("meta.actions", (actions) => {
-      const round = [...actions.querySelectorAll('[class*="action-button-container-"]')].filter((entry) => !/(^| )wide-/.test(entry.className)).pop();
-      const grouped = actions.querySelector('[class*="group-container-"] > [class*="icon-container-"]:not([class*="disabled-"])') ?? actions.querySelector('[class*="group-container-"] > [class*="icon-container-"]');
-      const sibling = round ?? grouped;
+      const round = actions.querySelector(':scope > [class*="round-"]');
+      const wide = actions.querySelector(':scope > [class*="button-"]:has(> [class*="label-"])');
+      const grouped = actions.querySelector('[class*="group-"] > [class*="toggle-button-"]');
+      const sibling = round ?? wide ?? grouped;
       if (!sibling) return;
       const button = document.createElement("div");
       button.className = [...sibling.classList].filter((name) => !name.startsWith("disabled-")).join(" ");
-      const frame = round ? button : document.createElement("div");
-      if (!round) {
+      const frame = sibling === grouped ? document.createElement("div") : button;
+      if (frame !== button) {
         frame.className = sibling.parentElement.className;
         frame.append(button);
       }
@@ -1362,18 +1363,24 @@ ${unpack(html)}`)?.[0] ?? null;
       button.title = LANGUAGES_HINT;
       button.dataset.mysTitleLanguages = "";
       button.innerHTML = LANGUAGES_ICON;
-      const size2 = sibling.querySelector("svg")?.getBoundingClientRect().width || 28;
-      button.querySelector("svg").setAttribute("style", `width: ${size2}px; height: ${size2}px; fill: none; stroke: var(--primary-foreground-color, #fff); opacity: .9`);
+      const icon = sibling.querySelector("svg");
+      const svg = button.querySelector("svg");
+      svg.setAttribute("class", icon?.getAttribute("class") ?? "");
+      const size2 = icon?.getBoundingClientRect().width || 24;
+      svg.setAttribute("style", `width: ${size2}px; height: ${size2}px; fill: none; stroke: currentColor`);
+      const label = sibling.querySelector(':scope > [class*="label-"]');
+      if (label) {
+        const text = document.createElement("div");
+        text.className = label.getAttribute("class") ?? "";
+        text.textContent = "Languages";
+        button.append(text);
+      }
       button.addEventListener("click", async () => {
         const title = await currentTitle();
         if (title) openLanguages(title);
       });
       actions.append(frame);
       return () => frame.remove();
-    });
-    api.anchors.watch("streams.toolbar", (toolbar) => {
-      toolbar.dataset.mysStreamsToolbar = "";
-      return () => delete toolbar.dataset.mysStreamsToolbar;
     });
     api.anchors.watch("streams.list", (native) => {
       const container = document.createElement("div");
@@ -1488,11 +1495,11 @@ ${stream.height === null ? "" : `${stream.height}p`}`,
     manifest: {
       id: "streams",
       name: "Stream languages",
-      version: "1.7.0",
+      version: "1.8.0",
       apiVersion: 0,
       description: "Shows streams in your languages first, grouped by quality, with audio and subtitle languages per title.",
       entry: "index.js",
-      anchors: ["streams.list", "streams.toolbar", "meta.actions", "settings.menu"]
+      anchors: ["streams.list", "meta.actions", "settings.menu"]
     },
     css: styles_default3,
     activate: activate3
@@ -1575,9 +1582,8 @@ ${stream.height === null ? "" : `${stream.height}p`}`,
   var ANCHORS = {
     "addons.installed.list": '[class*="addons-container-"] [class*="addons-list-container-"]',
     "addons.toolbar": '[class*="addons-container-"] [class*="selectable-inputs-container-"]',
-    "streams.list": '[class*="streams-list-container-"] [class*="streams-container-"]',
-    "streams.toolbar": '[class*="streams-list-container-"] [class*="select-choices-wrapper-"]',
-    "meta.actions": '[class*="metadetails-container-"] [class*="action-buttons-container-"]',
+    "streams.list": '[class*="streams-"][class*="panel-"] > [class*="body-"] > [class*="groups-"]',
+    "meta.actions": '[class*="hero-"] [class*="actions-"] > [class*="secondary-"]',
     "board.rows": '[class^="board-content-"]:not([class*="board-content-container-"])',
     "settings.menu": '[class*="settings-content-"] > [class*="menu-"]',
     "nav.vertical": '[class*="vertical-nav-bar-container-"]'
@@ -1894,13 +1900,15 @@ ${stream.height === null ? "" : `${stream.height}p`}`,
 .mys-badge { font-size: 11px; padding: 2px 8px; border-radius: 10px; background: rgba(255,255,255,.1); margin-left: 8px; font-weight: 400; }
 .mys-badge[data-kind="error"] { background: #e5484d; }
 .mys-settings-control { display: flex; justify-content: flex-end; align-items: center; }
-.mys-settings-hint { margin: -6px 0 14px; max-width: 480px; }
+[data-mys-settings-covered] { display: none !important; }
+/* Pages of rows get the app's row spacing; other pages get the card's padding. */
+.mys-settings-body:not(:has(> .mys-settings-row)):not(:has(> * > .mys-settings-row)) { padding: 16px 18px; }
 [data-mys-settings-section] .mys-muted { opacity: 1; color: rgba(255, 255, 255, .62); }
 .mys-settings-install { flex-wrap: wrap; justify-content: flex-end; }
 .mys-settings-install .mys-input { flex: 1 1 180px; }
 [data-failed] .mys-muted { color: #ff8a8e; opacity: 1; }
-/* While one of our sections is in view, the app's own marked entry steps back. */
-[data-mys-settings-active] > [class*="selected-"]:not([data-mys-settings-entry]) { background-color: transparent !important; opacity: .4 !important; }
+/* While one of our pages is open, the app's own marked entry (its fallback page) is unmarked. */
+[data-mys-settings-active] [class*="selected-"]:not([data-mys-settings-entry]) { background-color: transparent !important; color: inherit !important; font-weight: inherit !important; }
 `;
   var root = null;
   var toasts = null;
@@ -1942,61 +1950,109 @@ ${stream.height === null ? "" : `${stream.height}p`}`,
     root?.append(backdrop);
     return close;
   };
-  var BEFORE_SECTION = "streaming";
+  var DEFAULT_ICON = '<svg viewBox="0 0 24 24" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M10 4a2 2 0 1 1 4 0v2h4v4h-2a2 2 0 1 0 0 4h2v4h-4v-2a2 2 0 1 0-4 0v2H6v-4h2a2 2 0 1 0 0-4H6V6h4z"/></svg>';
+  var ROUTE_PREFIX = "mystremio-";
+  var slugOf = (label) => ROUTE_PREFIX + label.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "");
   var classOf = (element) => element?.getAttribute("class") ?? "";
-  var settingsSection = (label, mount) => watchAnchor("settings.menu", (menu) => {
-    const container = menu.parentElement?.querySelector('[class*="sections-container-"]');
-    const entries = [...menu.querySelectorAll("[data-section]")];
-    const reference = entries.find((entry) => entry.dataset.section === BEFORE_SECTION) ?? entries[entries.length - 1];
-    if (!container || !reference) return;
-    const titled = [...container.children].filter((child) => !child.hasAttribute("data-mys-settings-section") && child.querySelector(':scope > [class*="label-"]'));
-    const template = titled[0];
-    const target = titled[entries.indexOf(reference) - 1] ?? null;
-    const sample = template?.querySelector(':scope [class*="option-"]');
-    const button = h("div", { textContent: label, title: label, tabIndex: 0 });
+  var withoutSelected = (element) => [...element.classList].filter((name) => !name.startsWith("selected-")).join(" ");
+  var menuGroup = (menu) => {
+    const existing = menu.querySelector(":scope > [data-mys-settings-group]");
+    if (existing) return existing;
+    const native = [...menu.querySelectorAll(':scope > [class*="group-"]')];
+    const template = native[0];
+    if (!template) return null;
+    const label = h("div", { textContent: "Mystremio" });
+    label.className = classOf(template.querySelector(':scope > [class*="label-"]'));
+    const group = h("div", { dataset: { mysSettingsGroup: "" } }, [label]);
+    group.className = classOf(template);
+    menu.insertBefore(group, native[1] ?? null);
+    return group;
+  };
+  var settingsSection = (label, mount, icon = DEFAULT_ICON) => watchAnchor("settings.menu", (menu) => {
+    const group = menuGroup(menu);
+    const sampleItem = menu.querySelector(':scope > [class*="group-"]:not([data-mys-settings-group]) > [class*="item-"]');
+    const pane = menu.parentElement?.querySelector('[class*="page-container-"]');
+    if (!group || !sampleItem || !pane) return;
+    const slug = slugOf(label);
     const selected = [...menu.querySelectorAll('[class*="selected-"]')].flatMap((entry) => [...entry.classList]).find((name) => name.startsWith("selected-"));
-    button.className = [...reference.classList].filter((name) => !name.startsWith("selected-")).join(" ");
-    button.dataset.mysSettingsEntry = label;
-    reference.insertAdjacentElement("beforebegin", button);
-    const title = h("div", { textContent: label });
-    title.className = classOf(template?.querySelector(':scope > [class*="label-"]'));
-    const body = h("div", { className: "mys-settings-body" });
-    const section = h("div", {}, [title, body]);
-    section.className = classOf(template);
-    section.dataset.mysSettingsSection = label;
-    container.insertBefore(section, target);
-    const kit = {
-      option: (name, control, hint) => {
-        const heading = h("div", {}, [h("div", { textContent: name })]);
-        heading.className = classOf(sample?.querySelector(':scope > [class*="heading-"]'));
-        heading.firstElementChild.className = classOf(sample?.querySelector(':scope > [class*="heading-"] > [class*="label-"]'));
-        const content = h("div", { className: `${classOf(sample?.querySelector(':scope > [class*="content-"]'))} mys-settings-control` }, [control]);
-        const row2 = h("div", {}, [heading, content]);
-        row2.className = classOf(sample);
-        return hint ? h("div", { className: "mys-settings-option" }, [row2, h("div", { className: "mys-muted mys-settings-hint", textContent: hint })]) : row2;
-      }
+    const item = h("a", { href: `#/settings/${slug}`, title: label, tabIndex: 0, innerHTML: icon });
+    item.className = withoutSelected(sampleItem);
+    item.dataset.mysSettingsEntry = label;
+    item.firstElementChild?.setAttribute("class", classOf(sampleItem.querySelector("svg")));
+    item.firstElementChild?.setAttribute("style", "fill: none; stroke: currentColor");
+    const itemLabel = h("div", { textContent: label });
+    itemLabel.className = classOf(sampleItem.querySelector('[class*="item-label-"]'));
+    item.append(itemLabel);
+    group.append(item);
+    let page = null;
+    const open = () => {
+      const native = [...pane.children].find((child) => child instanceof HTMLElement && !child.hasAttribute("data-mys-settings-section")) ?? null;
+      const head = native?.querySelector(':scope > [class*="head-"]');
+      const sampleGroup = native?.querySelector('section[class*="group-"]');
+      const sampleRow = sampleGroup?.querySelector('[class*="card-"] > [class*="row-"]');
+      const sampleText = sampleRow?.querySelector(':scope > [class*="heading-"] > [class*="text-"]');
+      const sampleDescription = native?.querySelector('[class*="heading-"] [class*="text-"] > p');
+      const body = h("div", { className: "mys-settings-body" });
+      const card = h("div", { className: `${classOf(sampleGroup?.querySelector(':scope > [class*="card-"]'))} mys-settings-card` }, [body]);
+      const section = h("section", {}, [card]);
+      section.className = classOf(sampleGroup);
+      const title = h("h1", { textContent: label });
+      title.className = classOf(head?.querySelector("h1"));
+      const headElement = h("div", {}, [title]);
+      headElement.className = classOf(head);
+      const element = h("div", {}, [headElement, section]);
+      element.className = classOf(native);
+      element.dataset.mysSettingsSection = label;
+      const kit = {
+        option: (name, control, hint) => {
+          const nameElement = h("div", { textContent: name });
+          nameElement.className = classOf(sampleText?.querySelector('[class*="label-"]'));
+          const text = h("div", {}, [nameElement]);
+          text.className = classOf(sampleText);
+          if (hint) {
+            const description = h("p", { textContent: hint });
+            description.className = classOf(sampleDescription) || "mys-muted";
+            text.append(description);
+          }
+          const heading = h("div", {}, [text]);
+          heading.className = classOf(sampleRow?.querySelector(':scope > [class*="heading-"]'));
+          const controlElement = h("div", {}, [control]);
+          controlElement.className = `${classOf(sampleRow?.querySelector(':scope > [class*="control-"]'))} mys-settings-control`;
+          const row2 = h("div", {}, [heading, controlElement]);
+          row2.className = `${classOf(sampleRow)} mys-settings-row`;
+          return row2;
+        }
+      };
+      if (native) native.dataset.mysSettingsCovered = "";
+      pane.append(element);
+      page = { element, native, unmount: mount(body, kit) };
     };
-    const mark = () => {
-      const top = container.scrollTop + 50;
-      const start2 = section.offsetTop - container.offsetTop;
-      const active = top >= start2 && top < start2 + section.offsetHeight;
-      if (selected) button.classList.toggle(selected, active);
+    const close = () => {
+      if (!page) return;
+      page.unmount?.();
+      page.element.remove();
+      if (page.native) delete page.native.dataset.mysSettingsCovered;
+      page = null;
+    };
+    const sync = () => {
+      const active = window.location.hash.replace(/^#/, "").split("?")[0] === `/settings/${slug}`;
+      if (active && !page) open();
+      if (!active) close();
+      if (selected) item.classList.toggle(selected, active);
       if (active) {
         menu.dataset.mysSettingsActive = label;
       } else if (menu.dataset.mysSettingsActive === label) {
         delete menu.dataset.mysSettingsActive;
       }
     };
-    button.addEventListener("click", () => container.scrollTo({ top: section.offsetTop - container.offsetTop, behavior: "smooth" }));
-    container.addEventListener("scroll", mark);
-    mark();
-    const unmount = mount(body, kit);
+    window.addEventListener("hashchange", sync);
+    sync();
     return () => {
-      unmount?.();
-      container.removeEventListener("scroll", mark);
+      window.removeEventListener("hashchange", sync);
+      close();
       if (menu.dataset.mysSettingsActive === label) delete menu.dataset.mysSettingsActive;
-      button.remove();
-      section.remove();
+      item.remove();
+      if (!group.querySelector("[data-mys-settings-entry]")) group.remove();
     };
   });
   var confirm = ({ title, message, confirmLabel = "Continue" }) => new Promise((resolve) => {
@@ -2156,7 +2212,7 @@ ${stream.height === null ? "" : `${stream.height}p`}`,
         toast,
         confirm,
         panel: (content, onClose) => track(openPanel(content, onClose)),
-        settingsSection: (label, mount) => track(settingsSection(label, mount))
+        settingsSection: (label, mount, icon) => track(settingsSection(label, mount, icon))
       }
     };
   };
