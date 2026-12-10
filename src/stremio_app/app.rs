@@ -3,7 +3,8 @@ use native_windows_gui as nwg;
 use rand::Rng;
 use serde_json;
 use std::{
-    cell::RefCell,
+    cell::{Cell, RefCell},
+    collections::VecDeque,
     io::Read,
     os::windows::process::CommandExt,
     path::{Path, PathBuf},
@@ -18,8 +19,8 @@ use winapi::{
     um::{
         winbase::CREATE_BREAKAWAY_FROM_JOB,
         winuser::{
-            GetWindowLongA, SetWindowPos, GWL_STYLE, SWP_NOACTIVATE, SWP_NOZORDER, WM_DPICHANGED,
-            WS_CAPTION, WS_EX_TOPMOST,
+            GetDpiForWindow, GetWindowLongA, SetWindowPos, GWL_STYLE, SWP_NOACTIVATE, SWP_NOZORDER,
+            WM_DPICHANGED, WS_CAPTION, WS_EX_TOPMOST,
         },
     },
 };
@@ -30,18 +31,39 @@ use crate::stremio_app::{
         WEB_ENDPOINT, WINDOW_MIN_HEIGHT, WINDOW_MIN_WIDTH,
     },
     ipc::{CacheDirectoryRequest, RPCRequest, RPCResponse},
+    mpv_config,
     splash::SplashImage,
     stremio_player::Player,
     stremio_wevbiew::WebView,
     systray::SystemTray,
     updater,
-    window_helper::WindowStyle,
+    window_helper::{mini_player_min_size, WindowStyle},
     window_settings::WindowSettings,
     PipeServer,
 };
 
 use super::discord::DiscordRpc;
 use super::stremio_server::{ServerEvent, StremioServer};
+
+const WEBUI_RETRY_DELAYS_SECS: [u64; 2] = [2, 5];
+const WEBUI_READY_TIMEOUT_SECS: u64 = 30;
+const WEBUI_RETRY_READY_TIMEOUT_SECS: u64 = 15;
+const WEBUI_UNREACHABLE: &str = "Stremio couldn't load its interface. \
+    Check your internet connection, VPN or firewall, then click Retry.";
+
+pub enum WebUiEvent {
+    Ready,
+    LoadFailed(String),
+    Timeout(u64),
+    Retry(u64),
+}
+
+type WebUiEvents = Arc<Mutex<VecDeque<WebUiEvent>>>;
+
+fn send_webui_event(events: &WebUiEvents, notice: &nwg::NoticeSender, event: WebUiEvent) {
+    events.lock().unwrap().push_back(event);
+    notice.notice();
+}
 
 pub enum OpenRequest {
     Input(String),
@@ -52,7 +74,7 @@ pub enum OpenRequest {
 #[derive(Default, NwgUi)]
 pub struct MainWindow {
     pub command: String,
-    pub commands_path: Option<String>,
+    pub commands_server: RefCell<Option<PipeServer>>,
     pub webui_url: String,
     pub no_splash: bool,
     pub dev_tools: bool,
@@ -62,17 +84,30 @@ pub struct MainWindow {
     pub release_candidate: bool,
     pub autoupdater_setup_file: Arc<Mutex<Option<PathBuf>>>,
     pub requested_fullscreen: Arc<Mutex<Option<bool>>>,
+    pub requested_mini_player: Arc<Mutex<Option<bool>>>,
+    pub mini_player_active: Cell<bool>,
     pub requested_cache_directory: Arc<Mutex<Option<CacheDirectoryRequest>>>,
+    pub requested_mpv_config: Arc<Mutex<Option<u64>>>,
     pub requested_interface_scale: Arc<Mutex<Option<u64>>>,
     pub saved_window_style: RefCell<WindowStyle>,
     pub open_media_sender: RefCell<Option<flume::Sender<OpenRequest>>>,
     pub local_server_url: Arc<Mutex<Option<String>>>,
+    pub webui_events: WebUiEvents,
+    pub webui_ready: Cell<bool>,
+    pub webui_retries: Cell<usize>,
+    pub webui_generation: Cell<u64>,
     #[nwg_resource]
     pub embed: nwg::EmbedResource,
     #[nwg_resource(source_embed: Some(&data.embed), source_embed_str: Some("MAINICON"))]
     pub window_icon: nwg::Icon,
     #[nwg_resource(title: "Choose cache folder", action: nwg::FileDialogAction::OpenDirectory)]
     pub cache_directory_picker: nwg::FileDialog,
+    #[nwg_resource(
+        title: "Choose mpv configuration file",
+        action: nwg::FileDialogAction::Open,
+        filters: "mpv config(*.conf)|Any(*.*)"
+    )]
+    pub mpv_config_picker: nwg::FileDialog,
     #[nwg_control(icon: Some(&data.window_icon), title: APP_NAME, flags: "MAIN_WINDOW")]
     #[nwg_events(
         OnWindowClose: [Self::on_quit(SELF, EVT_DATA)],
@@ -106,6 +141,9 @@ pub struct MainWindow {
     #[nwg_events(OnNotice: [Self::on_toggle_fullscreen_notice] )]
     pub toggle_fullscreen_notice: nwg::Notice,
     #[nwg_control]
+    #[nwg_events(OnNotice: [Self::on_mini_player_notice] )]
+    pub mini_player_notice: nwg::Notice,
+    #[nwg_control]
     #[nwg_events(OnNotice: [Self::on_set_interface_scale_notice] )]
     pub set_interface_scale_notice: nwg::Notice,
     #[nwg_control]
@@ -120,6 +158,12 @@ pub struct MainWindow {
     #[nwg_control]
     #[nwg_events(OnNotice: [Self::on_cache_directory_notice])]
     pub cache_directory_notice: nwg::Notice,
+    #[nwg_control]
+    #[nwg_events(OnNotice: [Self::on_mpv_config_notice])]
+    pub mpv_config_notice: nwg::Notice,
+    #[nwg_control]
+    #[nwg_events(OnNotice: [Self::on_webui_notice])]
+    pub webui_notice: nwg::Notice,
 }
 
 impl MainWindow {
@@ -245,13 +289,6 @@ impl MainWindow {
             }
         });
 
-        // Single application IPC
-        let socket_path = Path::new(
-            self.commands_path
-                .as_ref()
-                .expect("Cannot initialie the single application IPC"),
-        );
-
         let autoupdater_endpoint = self.autoupdater_endpoint.clone();
         let force_update = self.force_update;
         let release_candidate = self.release_candidate;
@@ -308,7 +345,8 @@ impl MainWindow {
             }
         }); // thread
 
-        if let Ok(mut listener) = PipeServer::bind(socket_path) {
+        // Single application IPC
+        if let Some(mut listener) = self.commands_server.borrow_mut().take() {
             let focus_sender = self.focus_notice.sender();
             thread::spawn(move || loop {
                 if let Ok(mut stream) = listener.accept() {
@@ -333,6 +371,7 @@ impl MainWindow {
         }); // thread
 
         let toggle_fullscreen_sender = self.toggle_fullscreen_notice.sender();
+        let mini_player_sender = self.mini_player_notice.sender();
         let set_interface_scale_sender = self.set_interface_scale_notice.sender();
         let quit_sender = self.quit_notice.sender();
         let hide_splash_sender = self.hide_splash_notice.sender();
@@ -341,10 +380,15 @@ impl MainWindow {
 
         let discord_rpc = DiscordRpc::new(web_tx.clone());
         let requested_fullscreen = self.requested_fullscreen.clone();
+        let requested_mini_player = self.requested_mini_player.clone();
         let requested_cache_directory = self.requested_cache_directory.clone();
         let cache_directory_sender = self.cache_directory_notice.sender();
+        let requested_mpv_config = self.requested_mpv_config.clone();
+        let mpv_config_sender = self.mpv_config_notice.sender();
         let local_server_url = self.local_server_url.clone();
         let requested_interface_scale = self.requested_interface_scale.clone();
+        let webui_events = self.webui_events.clone();
+        let webui_sender = self.webui_notice.sender();
 
         thread::spawn(move || loop {
             if let Some(msg) = web_rx
@@ -357,7 +401,10 @@ impl MainWindow {
                     // The handshake. Here we send some useful data to the WEB UI
                     None if msg.is_handshake() => {
                         web_tx_web
-                            .send(RPCResponse::get_handshake(local_server_url.as_deref()))
+                            .send(RPCResponse::get_handshake(
+                                local_server_url.as_deref(),
+                                mpv_config::path().as_deref(),
+                            ))
                             .ok();
                     }
                     Some("pick-cache-directory") => {
@@ -387,6 +434,40 @@ impl MainWindow {
                             }
                         }
                     }
+                    Some("pick-mpv-config") => {
+                        if let Some(request_id) = msg
+                            .get_params()
+                            .and_then(|params| params.get("requestId"))
+                            .and_then(|value| value.as_u64())
+                        {
+                            let mut pending = requested_mpv_config.lock().unwrap();
+                            if pending.is_some() {
+                                web_tx_web
+                                    .send(RPCResponse::mpv_config_selected(
+                                        request_id,
+                                        Err("A file picker is already open".to_owned()),
+                                    ))
+                                    .ok();
+                            } else {
+                                *pending = Some(request_id);
+                                mpv_config_sender.notice();
+                            }
+                        }
+                    }
+                    Some("reset-mpv-config") => {
+                        if let Some(request_id) = msg
+                            .get_params()
+                            .and_then(|params| params.get("requestId"))
+                            .and_then(|value| value.as_u64())
+                        {
+                            let result = mpv_config::set("")
+                                .map(|_| mpv_config::path())
+                                .map_err(|error| error.to_string());
+                            web_tx_web
+                                .send(RPCResponse::mpv_config_selected(request_id, result))
+                                .ok();
+                        }
+                    }
                     Some("win-set-interface-scale") => {
                         if let Some(scale) = msg
                             .get_params()
@@ -408,6 +489,16 @@ impl MainWindow {
                             toggle_fullscreen_sender.notice();
                         }
                     }
+                    Some("win-set-pip") => {
+                        if let Some(enabled) = msg
+                            .get_params()
+                            .and_then(|params| params.get("enabled"))
+                            .and_then(|value| value.as_bool())
+                        {
+                            *requested_mini_player.lock().unwrap() = Some(enabled);
+                            mini_player_sender.notice();
+                        }
+                    }
                     Some("quit") => quit_sender.notice(),
                     Some("overlay-request") => {
                         if let Some(params) = msg.get_params().cloned() {
@@ -421,6 +512,9 @@ impl MainWindow {
                         }
                     }
                     Some("app-ready") => {
+                        *requested_mini_player.lock().unwrap() = Some(false);
+                        mini_player_sender.notice();
+                        send_webui_event(&webui_events, &webui_sender, WebUiEvent::Ready);
                         hide_splash_sender.notice();
                         web_tx_web
                             .send(RPCResponse::visibility_change(true, 1, false))
@@ -430,6 +524,16 @@ impl MainWindow {
                             .expect("Failed to send value to updater channel");
 
                         open_sender_web.send(OpenRequest::Ready).ok();
+                    }
+                    Some("app-load-error") => {
+                        if let Some(arg) = msg.get_params() {
+                            let detail = arg.as_str().unwrap_or_default().to_owned();
+                            send_webui_event(
+                                &webui_events,
+                                &webui_sender,
+                                WebUiEvent::LoadFailed(detail),
+                            );
+                        }
                     }
                     Some("app-error") => {
                         hide_splash_sender.notice();
@@ -481,7 +585,7 @@ impl MainWindow {
                                         "/SILENT",
                                         "/NOCANCEL",
                                         "/FORCECLOSEAPPLICATIONS",
-                                        "/TASKS=runapp",
+                                        "/MERGETASKS=runapp",
                                     ])
                                     .creation_flags(CREATE_BREAKAWAY_FROM_JOB)
                                     .stdin(process::Stdio::null())
@@ -580,6 +684,8 @@ impl MainWindow {
         } else {
             self.webui_url.clone()
         };
+        self.webui_ready.set(false);
+        self.webui_retries.set(0);
         if let Err(error) = self.webview.navigate(endpoint) {
             self.splash_screen.hide();
             nwg::modal_error_message(
@@ -587,6 +693,99 @@ impl MainWindow {
                 "Cannot load Stremio Web UI",
                 &error.to_string(),
             );
+        } else {
+            self.start_webui_deadline();
+        }
+    }
+    fn start_webui_deadline(&self) {
+        let generation = self.webui_generation.get() + 1;
+        self.webui_generation.set(generation);
+        let timeout = if self.webui_retries.get() > 0 {
+            WEBUI_RETRY_READY_TIMEOUT_SECS
+        } else {
+            WEBUI_READY_TIMEOUT_SECS
+        };
+        let events = self.webui_events.clone();
+        let sender = self.webui_notice.sender();
+        thread::spawn(move || {
+            thread::sleep(time::Duration::from_secs(timeout));
+            send_webui_event(&events, &sender, WebUiEvent::Timeout(generation));
+        });
+    }
+    fn retry_webui_silently(&self) -> bool {
+        let Some(&delay) = WEBUI_RETRY_DELAYS_SECS.get(self.webui_retries.get()) else {
+            return false;
+        };
+        self.webui_retries.set(self.webui_retries.get() + 1);
+        let generation = self.webui_generation.get() + 1;
+        self.webui_generation.set(generation);
+        let events = self.webui_events.clone();
+        let sender = self.webui_notice.sender();
+        thread::spawn(move || {
+            thread::sleep(time::Duration::from_secs(delay));
+            send_webui_event(&events, &sender, WebUiEvent::Retry(generation));
+        });
+        true
+    }
+    fn retry_webui(&self) {
+        match self.webview.retry() {
+            Ok(()) => self.start_webui_deadline(),
+            Err(error) => self.show_webui_error(&error.to_string()),
+        }
+    }
+    fn show_webui_error(&self, details: &str) {
+        self.splash_screen.hide();
+        self.on_show();
+        let choice = nwg::modal_message(
+            &self.window,
+            &nwg::MessageParams {
+                title: APP_NAME,
+                content: details,
+                buttons: nwg::MessageButtons::RetryCancel,
+                icons: nwg::MessageIcons::Error,
+            },
+        );
+        // The web UI can become ready while the dialog is open.
+        if self.webui_ready.get() {
+            return;
+        }
+        if choice == nwg::MessageChoice::Retry {
+            if !self.no_splash {
+                self.splash_screen.show();
+            }
+            self.retry_webui();
+        } else {
+            self.on_exit();
+        }
+    }
+    fn on_webui_notice(&self) {
+        let events: Vec<_> = self.webui_events.lock().unwrap().drain(..).collect();
+        for event in events {
+            let current = self.webui_generation.get();
+            match event {
+                WebUiEvent::Ready => {
+                    self.webui_ready.set(true);
+                    self.webui_retries.set(0);
+                }
+                _ if self.webui_ready.get() => {}
+                WebUiEvent::LoadFailed(detail) => {
+                    eprintln!("Web UI load error: {detail}");
+                    if !self.retry_webui_silently() {
+                        self.show_webui_error(&format!("{WEBUI_UNREACHABLE}\n\n{detail}"));
+                    }
+                }
+                WebUiEvent::Timeout(generation) if generation == current => {
+                    eprintln!("Web UI startup timed out");
+                    if self.webui_retries.get() > 0 || !self.retry_webui_silently() {
+                        self.show_webui_error(WEBUI_UNREACHABLE);
+                    }
+                }
+                WebUiEvent::Retry(generation) if generation == current => {
+                    eprintln!("Retrying the web UI (attempt {})", self.webui_retries.get());
+                    self.retry_webui();
+                }
+                WebUiEvent::Timeout(_) | WebUiEvent::Retry(_) => {}
+            }
         }
     }
     fn on_server_notice(&self) {
@@ -626,7 +825,26 @@ impl MainWindow {
     }
     fn on_min_max(&self, data: &nwg::EventData) {
         let data = data.on_min_max();
-        data.set_min_size(WINDOW_MIN_WIDTH, WINDOW_MIN_HEIGHT);
+        // nwg scales by the system DPI, but per-monitor v2 needs the window's monitor DPI
+        let system_dpi = unsafe { nwg::dpi() };
+        let dpi = self
+            .window
+            .handle
+            .hwnd()
+            .map_or(system_dpi, |hwnd| unsafe { GetDpiForWindow(hwnd) } as i32);
+        let mini_player_hwnd = self
+            .window
+            .handle
+            .hwnd()
+            .filter(|_| self.mini_player_active.get());
+        let (min_width, min_height) = match mini_player_hwnd {
+            Some(hwnd) => {
+                let (width, height) = mini_player_min_size(hwnd);
+                (width * 96 / dpi, height * 96 / dpi)
+            }
+            None => (WINDOW_MIN_WIDTH, WINDOW_MIN_HEIGHT),
+        };
+        data.set_min_size(min_width * dpi / system_dpi, min_height * dpi / system_dpi);
     }
     fn on_paint(&self) {
         if !self.splash_screen.visible() {
@@ -643,6 +861,7 @@ impl MainWindow {
             .try_borrow()
             .map(|style| style.full_screen)
             .unwrap_or(false)
+            || self.mini_player_active.get()
         {
             return;
         }
@@ -661,7 +880,15 @@ impl MainWindow {
                     .unwrap()
                     .take()
                     .unwrap_or(!saved_style.full_screen);
+                let left_mini_player = target && self.mini_player_active.get();
+                if left_mini_player {
+                    saved_style.set_mini_player(hwnd, false);
+                    self.mini_player_active.set(false);
+                }
                 saved_style.set_full_screen(hwnd, target);
+                if left_mini_player {
+                    self.transmit_mini_player_change(false);
+                }
                 self.tray.tray_topmost.set_enabled(!saved_style.full_screen);
                 self.tray
                     .tray_topmost
@@ -669,6 +896,38 @@ impl MainWindow {
             }
         }
         self.transmit_window_visibility_change();
+    }
+    fn transmit_mini_player_change(&self, enabled: bool) {
+        if let Ok(web_channel) = self.webview.channel.try_borrow() {
+            if let Some((web_tx, _)) = web_channel.as_ref() {
+                web_tx.send(RPCResponse::pip_change(enabled)).ok();
+            }
+        }
+    }
+    fn on_mini_player_notice(&self) {
+        let Some(target) = self.requested_mini_player.lock().unwrap().take() else {
+            return;
+        };
+        let Some(hwnd) = self.window.handle.hwnd() else {
+            return;
+        };
+        let Ok(mut saved_style) = self.saved_window_style.try_borrow_mut() else {
+            return;
+        };
+        let left_full_screen = target && saved_style.full_screen;
+        if left_full_screen {
+            saved_style.set_full_screen(hwnd, false);
+        }
+        self.mini_player_active.set(target);
+        let enabled = saved_style.set_mini_player(hwnd, target);
+        self.mini_player_active.set(enabled);
+        self.tray.tray_topmost.set_enabled(!enabled);
+        drop(saved_style);
+        if left_full_screen {
+            self.transmit_window_visibility_change();
+        }
+        self.transmit_window_state_change();
+        self.transmit_mini_player_change(enabled);
     }
     fn on_set_interface_scale_notice(&self) {
         let scale = self.requested_interface_scale.lock().unwrap().take();
@@ -708,6 +967,38 @@ impl MainWindow {
                     request.request_id,
                     result,
                 ))
+                .ok();
+        }
+    }
+    fn on_mpv_config_notice(&self) {
+        let request_id = *self.requested_mpv_config.lock().unwrap();
+        let Some(request_id) = request_id else { return };
+        let directory = mpv_config::path()
+            .and_then(|path| Path::new(&path).parent().map(Path::to_path_buf))
+            .or_else(|| dirs::config_dir().map(|dir| dir.join("mpv")));
+        if let Some(directory) = directory.as_deref().and_then(Path::to_str) {
+            self.mpv_config_picker.set_default_folder(directory).ok();
+        }
+        let result = if self.mpv_config_picker.run(Some(&self.window)) {
+            self.mpv_config_picker
+                .get_selected_item()
+                .map_err(|error| error.to_string())
+                .and_then(|path| {
+                    path.into_string()
+                        .map_err(|_| "The selected file path is not valid Unicode".to_owned())
+                })
+                .and_then(|path| {
+                    mpv_config::set(&path)
+                        .map(|_| Some(path))
+                        .map_err(|error| error.to_string())
+                })
+        } else {
+            Ok(mpv_config::path())
+        };
+        self.requested_mpv_config.lock().unwrap().take();
+        if let Some((web_tx, _)) = self.webview.channel.borrow().as_ref() {
+            web_tx
+                .send(RPCResponse::mpv_config_selected(request_id, result))
                 .ok();
         }
     }
@@ -757,6 +1048,11 @@ impl MainWindow {
     fn on_quit(&self, data: &nwg::EventData) {
         if let nwg::EventData::OnWindowClose(data) = data {
             data.close(false);
+        }
+        if self.mini_player_active.get() {
+            *self.requested_mini_player.lock().unwrap() = Some(false);
+            self.on_mini_player_notice();
+            return;
         }
         self.save_window_settings();
         self.window.set_visible(false);
